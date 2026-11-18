@@ -1824,7 +1824,7 @@ write.csv(
 )
 ```
 
-# Pulling round 3 (final) sample
+# Pulling round 3
 ```{r randomtests_round3}
 
 library(dplyr)
@@ -1914,6 +1914,98 @@ write.csv(
 )
 ```
 
+#updating round 3 (full sample)
+```{r updating round3}
+
+# Pulling round 3
+
+library(dplyr)
+
+# Load data
+df <- readRDS("data/hcmd.rds") %>%
+  mutate(case_number = as.character(case_number))
+
+# Load previously sampled cases (rounds 1 and 2 ONLY)
+round1 <- read.csv(
+  "code/cod_algorithm_extras/review_round1_sample.csv",
+  colClasses = "character"
+)
+
+round2 <- read.csv(
+  "code/cod_algorithm_extras/review_round2_sample.csv",
+  colClasses = "character"
+)
+
+previous_ids <- unique(c(round1$case_number, round2$case_number))
+
+# Eligible records: nonblank cause + exclude rounds 1 and 2
+eligible <- df %>%
+  filter(
+    !is.na(cause),
+    trimws(cause) != "",
+    !case_number %in% previous_ids
+  )
+
+# Total final sample size
+sample_size <- 1000
+
+stopifnot(nrow(eligible) >= sample_size)
+
+# Calculate proportional allocation by state
+state_counts <- eligible %>%
+  count(state_abbrev, name = "state_n") %>%
+  mutate(
+    state_proportion = state_n / sum(state_n),
+    exact_n = state_proportion * sample_size,
+    sample_n = floor(exact_n),
+    remainder = exact_n - sample_n
+  )
+
+# Distribute remaining slots to states with largest remainders
+remaining_slots <- sample_size - sum(state_counts$sample_n)
+
+if (remaining_slots > 0) {
+  state_counts <- state_counts %>%
+    arrange(desc(remainder)) %>%
+    mutate(
+      sample_n = sample_n + if_else(
+        row_number() <= remaining_slots, 1L, 0L
+      )
+    ) %>%
+    arrange(state_abbrev)
+}
+
+# Check allocations
+stopifnot(sum(state_counts$sample_n) == sample_size)
+
+# Draw proportional sample
+set.seed(3)
+
+round3 <- eligible %>%
+  inner_join(
+    state_counts %>% select(state_abbrev, sample_n),
+    by = "state_abbrev"
+  ) %>%
+  group_by(state_abbrev) %>%
+  group_modify(~ slice_sample(.x, n = unique(.x$sample_n))) %>%
+  ungroup() %>%
+  select(-sample_n)
+
+# Final checks
+stopifnot(nrow(round3) == sample_size)
+stopifnot(!anyDuplicated(round3$case_number))
+stopifnot(!any(round3$case_number %in% previous_ids))
+
+# Save sample
+write.csv(
+  round3,
+  "code/cod_algorithm_extras/full_sample.csv",
+  row.names = FALSE
+)
+
+
+```
+
 #checking round files 
 ```{r roundid}
 library(dplyr)
@@ -1969,7 +2061,7 @@ state_check
 ```
 
 
-#fourth sample
+#round3updated sample
 ```{r test3}
 library(dplyr)
 
@@ -1998,7 +2090,7 @@ stopifnot(nrow(round4) == 50, !anyDuplicated(round4$case_number))
 
 write.csv(
   round4,
-  "code/cod_algorithm_extras/review_round4_sample.csv",
+  "code/cod_algorithm_extras/review_round3_sample.csv",
   row.names = FALSE
 )
 
@@ -2010,4 +2102,65 @@ write.csv(
 
 ```
 
+#pulling round 4 (used as demo round 3)
+```{r round 4}
 
+# Pulling round 4
+
+library(dplyr)
+
+# Load data
+df <- readRDS("data/hcmd.rds") %>%
+  mutate(case_number = as.character(case_number))
+
+# Load previously sampled cases (rounds 1, 2, and 3 ONLY)
+round1 <- read.csv(
+  "code/cod_algorithm_extras/review_round1_sample.csv",
+  colClasses = "character"
+)
+
+round2 <- read.csv(
+  "code/cod_algorithm_extras/review_round2_sample.csv",
+  colClasses = "character"
+)
+
+round3 <- read.csv(
+  "code/cod_algorithm_extras/full_sample.csv",
+  colClasses = "character"
+)
+
+previous_ids <- unique(c(
+  round1$case_number,
+  round2$case_number,
+  round3$case_number
+))
+
+# Eligible records: nonblank cause + exclude rounds 1, 2, and 3
+eligible <- df %>%
+  filter(
+    !is.na(cause),
+    trimws(cause) != "",
+    !case_number %in% previous_ids
+  )
+
+# Random sample of 50
+set.seed(4)
+
+stopifnot(nrow(eligible) >= 50)
+
+round4 <- slice_sample(eligible, n = 50)
+
+# Final checks
+stopifnot(nrow(round4) == 50)
+stopifnot(!anyDuplicated(round4$case_number))
+stopifnot(!any(round4$case_number %in% previous_ids))
+
+# Save sample
+write.csv(
+  round4,
+  "code/cod_algorithm_extras/review_round3_sample.csv",
+  row.names = FALSE
+)
+
+
+```
