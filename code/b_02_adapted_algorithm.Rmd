@@ -2106,61 +2106,28 @@ write.csv(
 ```{r round 4}
 
 # Pulling round 4
-
 library(dplyr)
 
-# Load data
 df <- readRDS("data/hcmd.rds") %>%
   mutate(case_number = as.character(case_number))
 
-# Load previously sampled cases (rounds 1, 2, and 3 ONLY)
-round1 <- read.csv(
-  "code/cod_algorithm_extras/review_round1_sample.csv",
+# Load the 50 IDs from the validation project
+validation_ids <- read.csv(
+  "code/cod_algorithm_extras/validation_round3_ids.csv",
   colClasses = "character"
-)
+)$CASE_NUMBER
 
-round2 <- read.csv(
-  "code/cod_algorithm_extras/review_round2_sample.csv",
-  colClasses = "character"
-)
+# Recover the exact original algorithm records
+round3_recovered <- df %>%
+  filter(case_number %in% validation_ids)
 
-round3 <- read.csv(
-  "code/cod_algorithm_extras/full_sample.csv",
-  colClasses = "character"
-)
+# Verify
+nrow(round3_recovered)
+setdiff(validation_ids, round3_recovered$case_number)
 
-previous_ids <- unique(c(
-  round1$case_number,
-  round2$case_number,
-  round3$case_number
-))
-
-# Eligible records: nonblank cause + exclude rounds 1, 2, and 3
-eligible <- df %>%
-  filter(
-    !is.na(cause),
-    trimws(cause) != "",
-    !case_number %in% previous_ids
-  )
-
-# Random sample of 50
-set.seed(4)
-
-stopifnot(nrow(eligible) >= 50)
-
-round4 <- slice_sample(eligible, n = 50)
-
-# Final checks
-stopifnot(nrow(round4) == 50)
-stopifnot(!anyDuplicated(round4$case_number))
-stopifnot(!any(round4$case_number %in% previous_ids))
-
-# Save sample
 write.csv(
-  round4,
+  round3_recovered,
   "code/cod_algorithm_extras/review_round3_sample.csv",
   row.names = FALSE
 )
-
-
 ```
