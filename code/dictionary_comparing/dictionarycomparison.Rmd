@@ -1,0 +1,373 @@
+---
+title: "comparing"
+output: html_document
+date: "2026-11-11"
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+#using this to compare UCLA dictionary with HCMD dictionary 
+
+```{r loading}
+library(reticulate)
+library(readr)
+library(dplyr)
+library(purrr)
+
+# Standardizing facility names for comparison
+norm <- function(x) {
+  x |>
+    as.character() |>
+    stringr::str_to_upper() |>
+    stringr::str_squish()
+}
+
+#loading hcmd 
+hcmd <- import_from_path("a_00_all_facility_dictionaries", path = ".")
+
+#pulling HCMD facility names (since UCLA just is facility dictionary)
+hcmd_names <- grep("_facilities$", py_list_attributes(hcmd), value = TRUE)
+
+hcmd_list  <- map(hcmd_names, \(n) unlist(py_to_r(hcmd[[n]])))
+
+names(hcmd_list) <- sub("_facilities$", "", hcmd_names)
+
+#mimicking UCLA format 
+hcmd_tbl <- imap_dfr(hcmd_list, \(d, abb)
+  tibble(abb          = abb,
+         raw_spelling = norm(names(d)),
+         hcmd_clean   = norm(unname(d)))) |>
+  distinct()
+
+# ---- UCLA: fac_spellings.csv -----------------------------------------------
+
+ucla_tbl <- read_csv("fac_spellings.csv", show_col_types = FALSE) |>
+  transmute(abb          = state.abb[match(State, state.name)],
+            State,
+            ucla_facility_id = Facility.ID,
+            Jurisdiction,
+            raw_spelling = norm(xwalk_name_raw),
+            ucla_clean   = norm(xwalk_name_clean)) |>
+  distinct()
+
+# ---- Spelling-level comparison ---------------------------------------------
+
+#creating comparison dataset 
+cmp <- full_join(ucla_tbl, hcmd_tbl, by = c("abb", "raw_spelling")) |>
+  mutate(
+    State = coalesce(State, state.name[match(abb, state.abb)]),
+    found_in = case_when(
+      !is.na(ucla_clean) & !is.na(hcmd_clean) ~ "both",
+      !is.na(ucla_clean)                      ~ "UCLA only",
+      TRUE                                    ~ "HCMD only"),
+    clean_names = case_when(
+      found_in != "both"       ~ NA_character_,
+      ucla_clean == hcmd_clean ~ "same",
+      TRUE                     ~ "different"))
+
+cmp |> filter(!is.na(abb)) |> count(found_in, clean_names)
+
+# ---- Clean-name-level comparison -------------------------------------------
+clean_cmp <- full_join(
+  ucla_tbl |> filter(!is.na(abb)) |> distinct(abb, clean_name = ucla_clean) |> mutate(in_ucla = TRUE),
+  hcmd_tbl |> distinct(abb, clean_name = hcmd_clean) |> mutate(in_hcmd = TRUE),
+  by = c("abb", "clean_name")
+) |>
+  mutate(found_in = case_when(
+    in_ucla & in_hcmd ~ "both",
+    in_ucla           ~ "UCLA only",
+    TRUE              ~ "HCMD only")) |>
+  select(abb, clean_name, found_in)
+
+clean_cmp |> count(found_in)
+clean_cmp |> filter(found_in != "both") |> arrange(abb, clean_name) |> print(n = Inf)
+
+```
+
+
+#comparing raw data 
+```{r raw compare}
+# ---- Raw spelling comparison for shared clean names -----------------------
+
+# UCLA: collect all raw spellings associated with each clean name
+ucla_raw <- ucla_tbl |>
+  filter(!is.na(abb), !is.na(ucla_clean)) |>
+  group_by(abb, clean_name = ucla_clean) |>
+  summarise(
+    ucla_raw = list(sort(unique(na.omit(raw_spelling)))),
+    .groups = "drop"
+  )
+
+# HCMD: collect all raw spellings associated with each clean name
+hcmd_raw <- hcmd_tbl |>
+  filter(!is.na(abb), !is.na(hcmd_clean)) |>
+  group_by(abb, clean_name = hcmd_clean) |>
+  summarise(
+    hcmd_raw = list(sort(unique(na.omit(raw_spelling)))),
+    .groups = "drop"
+  )
+
+# Join only clean names that exist in BOTH datasets
+raw_cmp <- inner_join(ucla_raw, hcmd_raw,
+                      by = c("abb", "clean_name")) |>
+  mutate(
+    raw_names_same = map2_lgl(ucla_raw, hcmd_raw, setequal),
+
+    comparison = if_else(raw_names_same, "Same raw names", "Different raw names"),
+
+    ucla_raw_display = map_chr(ucla_raw, paste, collapse = " | "),
+    hcmd_raw_display = map_chr(hcmd_raw, paste, collapse = " | ")
+  ) |>
+  mutate(State = state.name[match(abb, state.abb)]) |>
+  select(State, abb, clean_name, comparison,
+         ucla_raw_display, hcmd_raw_display)
+
+# Summary
+raw_cmp |> count(comparison)
+
+# See all differences
+raw_cmp |>
+  filter(comparison == "Different raw names") |>
+  arrange(State, clean_name) |>
+  print(n = Inf)
+
+```
+
+#comparing mapping
+```{r mapping}
+# Get unique raw -> clean mappings from each dataset
+
+ucla_mappings <- ucla_tbl |>
+  filter(!is.na(abb), !is.na(raw_spelling), !is.na(ucla_clean)) |>
+  distinct(abb, raw_spelling, clean_name = ucla_clean) |>
+  mutate(in_ucla = TRUE)
+
+hcmd_mappings <- hcmd_tbl |>
+  filter(!is.na(abb), !is.na(raw_spelling), !is.na(hcmd_clean)) |>
+  distinct(abb, raw_spelling, clean_name = hcmd_clean) |>
+  mutate(in_hcmd = TRUE)
+
+# Compare mappings
+mapping_cmp <- full_join(
+  ucla_mappings,
+  hcmd_mappings,
+  by = c("abb", "raw_spelling", "clean_name")
+) |>
+  mutate(
+    found_in = case_when(
+      !is.na(in_ucla) & !is.na(in_hcmd) ~ "Both",
+      !is.na(in_ucla) ~ "UCLA only",
+      TRUE ~ "HCMD only"
+    ),
+    State = state.name[match(abb, state.abb)]
+  )
+mapping_cmp |>
+  count(found_in)
+pathway_counts <- full_join(
+  ucla_mappings |>
+    count(abb, clean_name, name = "ucla_pathways"),
+  hcmd_mappings |>
+    count(abb, clean_name, name = "hcmd_pathways"),
+  by = c("abb", "clean_name")
+) |>
+  mutate(
+    ucla_pathways = coalesce(ucla_pathways, 0L),
+    hcmd_pathways = coalesce(hcmd_pathways, 0L),
+    difference = ucla_pathways - hcmd_pathways,
+    State = state.name[match(abb, state.abb)]
+  )
+pathway_counts |>
+  filter(ucla_pathways > 0, hcmd_pathways > 0) |>
+  summarise(
+    n_shared_clean_names = n(),
+    mean_ucla_pathways = mean(ucla_pathways),
+    mean_hcmd_pathways = mean(hcmd_pathways),
+    same_n_pathways = sum(ucla_pathways == hcmd_pathways),
+    more_ucla = sum(ucla_pathways > hcmd_pathways),
+    more_hcmd = sum(hcmd_pathways > ucla_pathways)
+  )
+
+```
+
+overall unique mappings
+```{r unique}
+# Overall number of unique mappings
+mapping_cmp |>
+  count(found_in) |>
+  mutate(percent = round(n / sum(n) * 100, 1))
+
+pathway_comparison <- full_join(
+  ucla_mappings |>
+    group_by(abb, clean_name) |>
+    summarise(
+      ucla_n = n(),
+      ucla_names = paste(sort(unique(raw_spelling)), collapse = " | "),
+      .groups = "drop"
+    ),
+
+  hcmd_mappings |>
+    group_by(abb, clean_name) |>
+    summarise(
+      hcmd_n = n(),
+      hcmd_names = paste(sort(unique(raw_spelling)), collapse = " | "),
+      .groups = "drop"
+    ),
+
+  by = c("abb", "clean_name")
+) |>
+  mutate(
+    ucla_n = coalesce(ucla_n, 0L),
+    hcmd_n = coalesce(hcmd_n, 0L),
+
+    pathway_difference = case_when(
+      ucla_n == 0 ~ "HCMD only",
+      hcmd_n == 0 ~ "UCLA only",
+      ucla_names == hcmd_names ~ "Same pathways",
+      TRUE ~ "Different pathways"
+    ),
+
+    State = state.name[match(abb, state.abb)]
+  )
+
+pathway_comparison |>
+  count(pathway_difference)
+
+
+pathway_comparison |>
+  filter(ucla_n > 0, hcmd_n > 0) |>
+  summarise(
+    shared_clean_names = n(),
+    same_pathways = sum(pathway_difference == "Same pathways"),
+    different_pathways = sum(pathway_difference == "Different pathways"),
+    more_ucla_pathways = sum(ucla_n > hcmd_n),
+    more_hcmd_pathways = sum(hcmd_n > ucla_n),
+    equal_pathway_counts = sum(ucla_n == hcmd_n)
+  )
+
+pathway_comparison |>
+  filter(pathway_difference == "Different pathways") |>
+  arrange(State, clean_name) |>
+  select(State, clean_name, ucla_n, ucla_names, hcmd_n, hcmd_names) |>
+  print(n = Inf)
+
+
+```
+
+
+comparing walks 
+```{r same and diff}
+set.seed(123)
+
+same_pool <- mapping_cmp |>
+  filter(found_in == "Both") |>
+  select(abb, State, raw_spelling, clean_name) |>
+  distinct()
+
+same_examples <- same_pool |>
+  slice_sample(n = min(10, nrow(same_pool))) |>
+  left_join(
+    hcmd_mappings,
+    by = c("abb", "raw_spelling", "clean_name")
+  ) |>
+  transmute(
+    State,
+    UCLA_raw = raw_spelling,
+    HCMD_raw = raw_spelling,
+    clean_name
+  )
+
+print(same_examples, n = Inf)
+
+set.seed(123)
+
+different_pool <- pathway_comparison |>
+  filter(
+    pathway_difference == "Different pathways",
+    ucla_n > 0,
+    hcmd_n > 0
+  )
+
+different_examples <- different_pool |>
+  slice_sample(n = min(10, nrow(different_pool))) |>
+  transmute(
+    State,
+    UCLA_raw = ucla_names,
+    HCMD_raw = hcmd_names,
+    clean_name
+  )
+
+print(different_examples, n = Inf)
+
+shared_raw_counts <- pathway_comparison |>
+  filter(ucla_n > 0, hcmd_n > 0) |>
+  summarise(
+    shared_clean_names = n(),
+    UCLA_raw_names = sum(ucla_n),
+    HCMD_raw_names = sum(hcmd_n),
+    UCLA_avg_per_clean = mean(ucla_n),
+    HCMD_avg_per_clean = mean(hcmd_n)
+  )
+
+shared_raw_counts
+
+# Compare mappings within the 390 shared clean names
+
+shared_mapping_comparison <- mapping_cmp |>
+  semi_join(
+    pathway_comparison |>
+      filter(ucla_n > 0, hcmd_n > 0) |>
+      select(abb, clean_name),
+    by = c("abb", "clean_name")
+  )
+
+# Count shared vs different mappings
+
+shared_mapping_comparison |>
+  count(found_in) |>
+  mutate(percent = round(n / sum(n) * 100, 1))
+```
+
+#comparing to HIFLD 
+```{r hifld}
+library(sf)
+hifld<-st_read("latest_facility_boundaries.gpkg")
+
+hifld <- hifld |> mutate(hifld_id = row_number())   # run once; skip if hifld already has a stable ID
+
+hifld_tbl <- hifld |>
+  st_drop_geometry() |>
+  transmute(hifld_id,
+            abb        = STATE,
+            hifld_name = norm(NAME))
+
+ucla_clean_tbl <- ucla_tbl |>
+  filter(!is.na(abb)) |>
+  distinct(abb, ucla_clean)
+
+ucla_vs_hifld <- ucla_clean_tbl |>
+  mutate(in_hifld = paste(abb, ucla_clean) %in% paste(hifld_tbl$abb, hifld_tbl$hifld_name))
+
+ucla_vs_hifld |> count(in_hifld)
+ucla_vs_hifld |> filter(!in_hifld) |> arrange(abb, ucla_clean) |> print(n = Inf)
+
+hifld_unmatched_tbl <- hifld_tbl |>
+  anti_join(ucla_clean_tbl, by = c("abb", "hifld_name" = "ucla_clean"))
+
+hifld_unmatched_tbl |> arrange(abb, hifld_name) |> print(n = Inf)
+
+hifld_unmatched <- hifld |> semi_join(hifld_unmatched_tbl, by = "hifld_id")
+
+
+ucla_unmatched_tbl <- ucla_tbl |>
+  filter(!is.na(abb)) |>
+  mutate(in_hifld = paste(abb, ucla_clean) %in% paste(hifld_tbl$abb, hifld_tbl$hifld_name)) |>
+  filter(!in_hifld) |>
+  distinct(abb, State, ucla_facility_id, Jurisdiction, ucla_clean) |>
+  arrange(abb, ucla_clean)
+
+nrow(ucla_unmatched_tbl)
+```
