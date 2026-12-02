@@ -2074,6 +2074,7 @@ df.to_excel(output_file, index=False)
 
 
 ```{r lookingatoutput}
+
 output<-read_xlsx("code/cod_algorithm_extras/b_01_full_results_ICD.xlsx")
 
 output%>%filter(is.na(CAUSE))%>%count()

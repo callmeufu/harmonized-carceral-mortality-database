@@ -1,0 +1,356 @@
+---
+title: "algorithm_testing"
+output: html_document
+date: "2026-11-04"
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(readxl)
+```
+
+# Helper functions (defined once, used for every round)
+
+```{r helpers}
+# Pool the a/b columns for one level into an unordered set of labels per case.
+# Drops blanks / NA / "N/A", splits entries on "|", removes duplicates.
+get_sets <- function(data, cols) {
+  map(seq_len(nrow(data)), function(i) {
+    x <- unlist(data[i, cols], use.names = FALSE)
+    x <- trimws(as.character(x))
+    x <- x[!is.na(x) & x != "" & toupper(x) != "N/A"]
+    x <- unlist(strsplit(x, "\\s*\\|\\s*"))
+    x <- trimws(x)
+    unique(x[x != ""])
+  })
+}
+
+# The MD's preferred label for one level = first label in the "a" column.
+# (Assumes column a is the preferred choice -- confirm with the MDs.)
+get_preferred <- function(data, col) {
+  map_chr(seq_len(nrow(data)), function(i) {
+    x <- trimws(as.character(data[[col]][i]))
+    if (is.na(x) || x == "" || toupper(x) == "N/A") return(NA_character_)
+    parts <- trimws(strsplit(x, "\\s*\\|\\s*")[[1]])
+    parts <- parts[parts != ""]
+    if (length(parts) == 0) NA_character_ else parts[1]
+  })
+}
+
+# Containment: share of the MD labels that appear in the algorithm output.
+# Denominator = number of MD labels (NA if the MD gave none).
+containment <- function(md_set, algo_set) {
+  if (length(md_set) == 0) return(NA_real_)
+  length(intersect(md_set, algo_set)) / length(md_set)
+}
+
+# 1 if the MD's preferred label is anywhere in the algorithm set, else 0.
+pref_captured <- function(pref, algo_set) {
+  if (is.na(pref)) return(NA_real_)
+  as.numeric(pref %in% algo_set)
+}
+
+# Tag labels with their level so overall matching must agree on level.
+# (Guard needed: paste0("L1::", character(0)) returns "L1::", a phantom label.)
+tag_level <- function(x, lvl) {
+  if (length(x) == 0) character(0) else paste0(lvl, "::", x)
+}
+
+# Score one round.
+#   output, validation : data frames as read from Excel
+#   algo_cols, md_cols : named lists (L1, L2, L3), each a c("a col", "b col")
+#                        as they appear AFTER the join (i.e., with suffixes)
+score_round <- function(output, validation, algo_cols, md_cols) {
+
+  output <- output %>%
+    mutate(case_number = as.character(case_number))
+
+  validation <- validation %>%
+    mutate(case_number = as.character(CASE_NUMBER)) %>%
+    filter(case_number != "EX-0001")
+
+  comparing <- inner_join(output, validation,
+                          by = "case_number", suffix = c("_1", "_2"))
+
+  algo <- map(algo_cols, ~ get_sets(comparing, .x))
+  md   <- map(md_cols,   ~ get_sets(comparing, .x))
+  pref <- map(md_cols,   ~ get_preferred(comparing, .x[1]))
+
+  algo_all <- pmap(list(algo$L1, algo$L2, algo$L3),
+                   function(a, b, c) c(tag_level(a, "L1"),
+                                       tag_level(b, "L2"),
+                                       tag_level(c, "L3")))
+  md_all   <- pmap(list(md$L1, md$L2, md$L3),
+                   function(a, b, c) c(tag_level(a, "L1"),
+                                       tag_level(b, "L2"),
+                                       tag_level(c, "L3")))
+
+  comparing <- comparing %>%
+    mutate(
+      # share of MD labels found in algorithm output
+      containment_overall = map2_dbl(md_all,  algo_all,  containment),
+      containment_L1      = map2_dbl(md$L1,   algo$L1,   containment),
+      containment_L2      = map2_dbl(md$L2,   algo$L2,   containment),
+      containment_L3      = map2_dbl(md$L3,   algo$L3,   containment),
+
+      # was the MD's preferred label captured anywhere in the algorithm set?
+      pref_L1 = map2_dbl(pref$L1, algo$L1, pref_captured),
+      pref_L2 = map2_dbl(pref$L2, algo$L2, pref_captured),
+      pref_L3 = map2_dbl(pref$L3, algo$L3, pref_captured),
+
+      # how many labels did the algorithm return? (context for containment)
+      algo_n_overall = lengths(algo_all),
+      algo_n_L1 = lengths(algo$L1),
+      algo_n_L2 = lengths(algo$L2),
+      algo_n_L3 = lengths(algo$L3)
+    )
+
+  summary_tbl <- comparing %>%
+    summarise(
+      n = n(),
+      overall_mean = mean(containment_overall, na.rm = TRUE),
+      overall_median = median(containment_overall, na.rm = TRUE),
+      overall_fully_contained = mean(containment_overall == 1, na.rm = TRUE),
+
+      L1_mean = mean(containment_L1, na.rm = TRUE),
+      L2_mean = mean(containment_L2, na.rm = TRUE),
+      L3_mean = mean(containment_L3, na.rm = TRUE),
+
+      pref_L1_captured = mean(pref_L1, na.rm = TRUE),
+      pref_L2_captured = mean(pref_L2, na.rm = TRUE),
+      pref_L3_captured = mean(pref_L3, na.rm = TRUE),
+
+      algo_labels_overall = mean(algo_n_overall),
+      algo_labels_L1 = mean(algo_n_L1),
+      algo_labels_L2 = mean(algo_n_L2),
+      algo_labels_L3 = mean(algo_n_L3),
+
+      # cases dropped from the containment means (MD gave no label)
+      n_na_overall = sum(is.na(containment_overall)),
+      n_na_L1 = sum(is.na(containment_L1)),
+      n_na_L2 = sum(is.na(containment_L2)),
+      n_na_L3 = sum(is.na(containment_L3))
+    )
+
+  list(cases = comparing, summary = summary_tbl)
+}
+```
+
+# Round 2
+
+```{r round2}
+output_r2     <- read_excel("review_round2_sample.xlsx")
+validation_r2 <- read_excel("resolved_training.xlsx")
+
+# Round 2 column names differ between files, so no suffixes are added
+algo_cols_r2 <- list(
+  L1 = c("class_level_1a", "class_level_1b"),
+  L2 = c("class_level_2a", "class_level_2b"),
+  L3 = c("class_level_3a", "class_level_3b")
+)
+md_cols_r2 <- list(
+  L1 = c("LEVEL_1A", "LEVEL_1B"),
+  L2 = c("LEVEL_2A", "LEVEL_2B"),
+  L3 = c("LEVEL_3A", "LEVEL_3B")
+)
+
+res_r2 <- score_round(output_r2, validation_r2, algo_cols_r2, md_cols_r2)
+res_r2$summary
+```
+
+# Round 3
+
+```{r round3}
+output_r3     <- read_excel("review_round3_sample.xlsx")
+validation_r3 <- read_excel("resolved_round3.xlsx")
+
+# Round 3 files share column names, so the join adds _1 (algorithm) / _2 (MD)
+algo_cols_r3 <- list(
+  L1 = c("class_level_1a_1", "class_level_1b_1"),
+  L2 = c("class_level_2a_1", "class_level_2b_1"),
+  L3 = c("class_level_3a_1", "class_level_3b_1")
+)
+md_cols_r3 <- list(
+  L1 = c("class_level_1a_2", "class_level_1b_2"),
+  L2 = c("class_level_2a_2", "class_level_2b_2"),
+  L3 = c("class_level_3a_2", "class_level_3b_2")
+)
+
+res_r3 <- score_round(output_r3, validation_r3, algo_cols_r3, md_cols_r3)
+res_r3$summary
+```
+Example cases
+
+```{r example-fn}
+# One row per case x level: what the algorithm gave, what the MD gave,
+# what was shared, and the scores.
+#   cases     : res_r3$cases (or res_r2$cases)
+#   algo_cols : the same named list passed to score_round()
+#   md_cols   : the same named list passed to score_round()
+#   case_ids  : specific case numbers to show; if NULL, n are sampled at random
+example_table <- function(cases, algo_cols, md_cols,
+                          case_ids = NULL, n = 2, seed = 1) {
+
+  if (is.null(case_ids)) {
+    set.seed(seed)
+    case_ids <- sample(cases$case_number, min(n, nrow(cases)))
+  }
+  sub <- cases %>% filter(case_number %in% case_ids)
+
+  map_dfr(names(algo_cols), function(lvl) {
+    algo <- get_sets(sub, algo_cols[[lvl]])
+    md   <- get_sets(sub, md_cols[[lvl]])
+    pref <- get_preferred(sub, md_cols[[lvl]][1])
+
+    tibble(
+      case_number        = sub$case_number,
+      level              = lvl,
+      algorithm_labels   = map_chr(algo, ~ paste(.x, collapse = "; ")),
+      md_labels          = map_chr(md,   ~ paste(.x, collapse = "; ")),
+      md_preferred       = pref,
+      shared             = map2_chr(md, algo, ~ paste(intersect(.x, .y), collapse = "; ")),
+      containment        = map2_dbl(md, algo, containment),
+      preferred_captured = map2_dbl(pref, algo, pref_captured)
+    )
+  }) %>%
+    arrange(case_number, level)
+}
+```
+
+```{r example-random}
+# Option 1: two random cases
+ex_random <- example_table(res_r3$cases, algo_cols_r3, md_cols_r3, n = 2)
+knitr::kable(ex_random, digits = 2)
+```
+
+```{r example-picked}
+# Option 2: hand-pick one fully contained case and one partial case
+perfect_id <- res_r3$cases %>%
+  filter(containment_overall == 1) %>% slice(1) %>% pull(case_number)
+
+partial_id <- res_r3$cases %>%
+  filter(containment_overall < 1) %>% slice(1) %>% pull(case_number)
+
+ex_picked <- example_table(res_r3$cases, algo_cols_r3, md_cols_r3,
+                           case_ids = c(perfect_id, partial_id))
+knitr::kable(ex_picked, digits = 2)
+```
+
+```{r validating more}
+# Precision / recall / F1 for the COD algorithm validation.
+# Works on top of your existing helpers (get_sets) and score_round() output.
+#
+# Usage (after score_round):
+#   m_r3 <- score_metrics(res_r3$cases, algo_cols_r3, md_cols_r3)
+#   m_r3$summary      # one table: L1, L2, L3, level-specific, level-agnostic
+#   m_r3$per_case     # per-case P/R/F1, pooled over levels (level-agnostic)
+#   m_r3$per_case_lvl # per-case P/R/F1 within each level
+#
+# Definitions
+#   TP     = labels in BOTH the MD set and the algorithm set (same level)
+#   n_md   = labels the MD gave          (denominator of recall)
+#   n_algo = labels the algorithm gave   (denominator of precision)
+#   precision = TP / n_algo
+#   recall    = TP / n_md
+#   F1        = 2*TP / (n_md + n_algo)   (identical to 2PR/(P+R); stays defined
+#                                          when TP = 0 but both sets are non-empty)
+#
+#   Level-specific : P/R/F1 computed within each of L1, L2, L3 (counts pooled
+#                    over cases), then the three levels are averaged with equal
+#                    weight, so a level with fewer labels counts as much as one
+#                    with more.
+#   Level-agnostic : counts from all three levels are pooled first, then P/R/F1
+#                    computed once, so levels with more labels weigh more.
+#
+# Labels are matched within a level only (an L2 "Undetermined" can't match an
+# L3 "Undetermined").
+
+library(tidyverse)
+
+# Sets of labels per case, for each level in `cols` (named list L1/L2/L3).
+# If fill_undetermined = TRUE, an empty L2 or L3 set is recoded to
+# "Undetermined" whenever that case has an L1 label (e.g. MD file has
+# L1 = Internal and blank L2/L3 for "NATURAL: NA").
+# "N/A" cells (empty slot B) are still treated as empty.
+level_sets <- function(data, cols, fill_undetermined = FALSE) {
+  sets <- map(cols, ~ get_sets(data, .x))
+  if (fill_undetermined) {
+    for (lvl in c("L2", "L3")) {
+      sets[[lvl]] <- map2(
+        sets[[lvl]], sets[["L1"]],
+        function(s, l1) if (length(s) == 0 && length(l1) > 0) "Undetermined" else s
+      )
+    }
+  }
+  sets
+}
+
+# Adds precision / recall / F1 columns to a table with tp, n_md, n_algo.
+# NA when the denominator is zero (e.g. algorithm returned no labels).
+add_prf <- function(d) {
+  d %>% mutate(
+    precision = if_else(n_algo > 0, tp / n_algo, NA_real_),
+    recall    = if_else(n_md   > 0, tp / n_md,   NA_real_),
+    f1        = if_else(n_md + n_algo > 0, 2 * tp / (n_md + n_algo), NA_real_)
+  )
+}
+
+score_metrics <- function(cases, algo_cols, md_cols, md_fill_undetermined = TRUE) {
+
+  algo <- level_sets(cases, algo_cols, fill_undetermined = FALSE)
+  md   <- level_sets(cases, md_cols,   fill_undetermined = md_fill_undetermined)
+
+  # one row per case x level with the raw counts
+  counts <- map_dfr(names(algo_cols), function(lvl) {
+    tibble(
+      case_number = cases$case_number,
+      level  = lvl,
+      tp     = map2_int(md[[lvl]], algo[[lvl]], ~ length(intersect(.x, .y))),
+      n_md   = lengths(md[[lvl]]),
+      n_algo = lengths(algo[[lvl]])
+    )
+  })
+
+  # per-case, within each level
+  per_case_lvl <- counts %>% add_prf()
+
+  # per-case, levels pooled (level-agnostic)
+  per_case <- counts %>%
+    group_by(case_number) %>%
+    summarise(tp = sum(tp), n_md = sum(n_md), n_algo = sum(n_algo),
+              .groups = "drop") %>%
+    add_prf()
+
+  # pooled over cases, one row per level
+  by_level <- counts %>%
+    group_by(level) %>%
+    summarise(tp = sum(tp), n_md = sum(n_md), n_algo = sum(n_algo),
+              .groups = "drop") %>%
+    add_prf()
+
+  # level-specific: equal-weight mean of the three level rows
+  level_specific <- by_level %>%
+    summarise(across(c(precision, recall, f1), ~ mean(.x, na.rm = TRUE))) %>%
+    mutate(scope = "Level-specific (mean of L1, L2, L3)")
+
+  # level-agnostic: pool all counts, then compute once
+  level_agnostic <- by_level %>%
+    summarise(tp = sum(tp), n_md = sum(n_md), n_algo = sum(n_algo)) %>%
+    add_prf() %>%
+    mutate(scope = "Level-agnostic (all labels pooled)")
+
+  summary_tbl <- bind_rows(
+    by_level %>% rename(scope = level),
+    level_specific,
+    level_agnostic
+  ) %>%
+    select(scope, tp, n_md, n_algo, precision, recall, f1)
+
+  list(summary = summary_tbl, per_case = per_case, per_case_lvl = per_case_lvl)
+}
+m_r3 <- score_metrics(res_r3$cases, algo_cols_r3, md_cols_r3)
+
+knitr::kable(m_r3$summary, digits = 3)
+```
