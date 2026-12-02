@@ -1562,6 +1562,516 @@ df.to_excel(
 )
 ```
 
+#adapted
+```{python dec1}
+import pandas as pd
+import numpy as np
+from rapidfuzz import fuzz
+import re
+
+
+# ---------------------------------------------------------------------------
+# CONFIG
+# ---------------------------------------------------------------------------
+
+excel_file_name = "code/cod_algorithm_extras/z_archived/COD Coding Input template_1.xlsx"
+sub_sheet = "Sheet1"
+
+keywords_excel = "code/b_00_final_kw_v1.xlsx"
+kw_sub_sheet = "kw_icd_categories"
+
+output_file = "code/cod_algorithm_extras/b_01_full_results_ICD.xlsx"
+
+FUZZY_THRESHOLD = 85
+
+# When a specific Level 3 label and a generic "Other ..." label are both
+# matched under the same Level 2 parent, keep only the specific one.
+# Set to False to keep both (the v1 behaviour).
+SUPPRESS_GENERIC_WHEN_SPECIFIC = True
+GENERIC_LABELS = {
+    "Other Accidental",
+    "Other Communicable Disease",
+    "Other Non-Communicable Disease",
+}
+
+UNDETERMINED = "Undetermined"
+NA = "N/A"
+
+
+# ---------------------------------------------------------------------------
+# LOAD DATA
+# ---------------------------------------------------------------------------
+
+df = pd.read_excel(
+    excel_file_name,
+    sheet_name=sub_sheet,
+    engine="openpyxl"
+)
+
+df["CAUSE"] = (
+    df["CAUSE"]
+    .fillna("")
+    .astype(str)
+    .str.strip()
+    .str.upper()
+)
+
+
+# ---------------------------------------------------------------------------
+# TEXT CLEANING: known typos / missing spaces seen in the validation set.
+# Applied to the text before matching. Extend as new ones turn up.
+# ---------------------------------------------------------------------------
+
+TEXT_FIXES = {
+    r"INTRACRANIALHEMORRHAGE": "INTRACRANIAL HEMORRHAGE",
+    r"OBSTRUCTIVEPULMONARY": "OBSTRUCTIVE PULMONARY",
+    r"PNEMONIA": "PNEUMONIA",
+    r"CIRCHOSIS": "CIRRHOSIS",
+    r"THROMOEMBOLI": "THROMBOEMBOLI",
+}
+
+
+def fix_text(text):
+    for pattern, repl in TEXT_FIXES.items():
+        text = re.sub(pattern, repl, text)
+    return text
+
+
+df["CAUSE_CLEAN"] = df["CAUSE"].apply(fix_text)
+
+
+# ---------------------------------------------------------------------------
+# LOAD KEYWORDS
+# ---------------------------------------------------------------------------
+
+kw_df = pd.read_excel(
+    keywords_excel,
+    sheet_name=kw_sub_sheet,
+    engine="openpyxl"
+)
+
+
+def clean(col):
+    return (
+        kw_df[col]
+        .dropna()
+        .astype(str)
+        .str.upper()
+        .str.strip()
+        .tolist()
+    )
+
+
+od_keywords = clean("OVERDOSE KEYWORDS")
+cold_keywords = clean("COLD KEYWORDS")
+heat_keywords = clean("HEAT KEYWORDS")
+suicide_keywords = clean("SUICIDE KEYWORDS")
+homicide_keywords = clean("HOMICIDE KEYWORDS")
+cardio_keywords = clean("CARDIOVASCULAR KEYWORDS")
+resp_keywords = clean("RESPIRATORY KEYWORDS")
+ca_keywords = clean("CANCERS KEYWORDS")
+neuro_keywords = clean("NEUROPSYCHIATRIC KEYWORDS")
+covid_keywords = clean("COVID-19 KEYWORDS")
+comm_keywords = clean("COMMUNICABLE DISEASE KEYWORDS")
+non_comm_keywords = clean("NONCOMMUNICABLE DISEASE KEYWORDS")
+acc_keywords = clean("ACCIDENTAL KEYWORDS")
+digestive_keywords = clean("DIGESTIVE KEYWORDS")
+genitourinary_keywords = clean("GENITOUTINARY KEYWORDS")
+endocrine_keywords = clean("ENDROCRINE, NUTRITIONAL, AND METABOLIC DISEASE  KEYWORDS")
+
+# NEW: words that identify Level 1 (natural / internal) on their own, used
+# only when no Level 3 keyword matches (e.g. "NATURAL: NA").
+internal_keywords = clean("INTERNAL KEYWORDS")
+
+
+# ---------------------------------------------------------------------------
+# KEYWORD PATCHES (applied in code so the Excel file is untouched; once you
+# agree with them, move them into b_00_final_kw_v1.xlsx and delete this block)
+# ---------------------------------------------------------------------------
+
+def _remove(lst, items):
+    drop = set(items)
+    lst[:] = [k for k in lst if k not in drop]
+
+
+def _add(lst, items):
+    for k in items:
+        if k not in lst:
+            lst.append(k)
+
+
+# liver terms were filed under Genitourinary / generic non-communicable
+_remove(genitourinary_keywords,
+        ["LIVER DISEASE", "LIVER FAILURE", "FATTY LIVER",
+         "HEPATIC FAILURE", "HEPATIC STEATOSIS", "HEPATITIS"])
+_remove(non_comm_keywords, ["CIRRHOSIS"])
+_add(digestive_keywords,
+     ["LIVER DISEASE", "LIVER FAILURE", "FATTY LIVER",
+      "HEPATIC FAILURE", "HEPATIC STEATOSIS", "CIRRHOSIS"])
+
+# pneumonia is an infection -> communicable, not respiratory
+_remove(resp_keywords, ["PNEUMONIA"])
+_add(comm_keywords, ["PNEUMONIA"])
+
+# gaps found in validation
+_add(neuro_keywords, ["SUBARACHNOID HEMORRHAGE", "DEMENTIA"])
+_add(cardio_keywords, ["THROMBOEMBOLI", "PULMONARY THROMBOEMBOLISM"])
+
+
+# ---------------------------------------------------------------------------
+# HIERARCHY DEFINITIONS
+# ---------------------------------------------------------------------------
+
+# level3 flag -> list of keywords used to detect that flag
+level3_groups = {
+    "COLD": cold_keywords,
+    "HEAT": heat_keywords,
+    "OVERDOSE": od_keywords,
+    "ACCIDENTAL": acc_keywords,
+    "SUICIDE": suicide_keywords,
+    "HOMICIDE": homicide_keywords,
+    "COVID": covid_keywords,
+    "COMM_DISEASE": comm_keywords,
+    "CANCER": ca_keywords,
+    "CARDIOVASCULAR": cardio_keywords,
+    "RESPIRATORY": resp_keywords,
+    "NEUROPSYCHIATRIC": neuro_keywords,
+    "DIGESTIVE": digestive_keywords,
+    "GENITOURINARY": genitourinary_keywords,
+    "ENDOCRINE_METABOLIC": endocrine_keywords,
+    "NON_COMM_DISEASE": non_comm_keywords
+}
+
+# level3 flag -> readable label
+# (must match the review template's dropdown wording character for character)
+class3_labels = {
+    "COLD": "Cold-related death",
+    "HEAT": "Heat-related death",
+    "OVERDOSE": "Overdose",
+    "ACCIDENTAL": "Other Accidental",
+    "SUICIDE": "Suicide",
+    "HOMICIDE": "Homicide",
+    "COVID": "COVID-19",
+    "COMM_DISEASE": "Other Communicable Disease",
+    "CANCER": "Cancer",
+    "CARDIOVASCULAR": "Cardiovascular Disease",
+    "RESPIRATORY": "Respiratory Disease",
+    "NEUROPSYCHIATRIC": "Neuropsychiatric Conditions",
+    "DIGESTIVE": "Digestive",
+    "GENITOURINARY": "Genitourinary",
+    "ENDOCRINE_METABOLIC": "Endocrine, Nutritional, and Metabolic",
+    "NON_COMM_DISEASE": "Other Non-Communicable Disease"
+}
+
+# level3 flag -> level2 parent label
+level2_parent = {
+    "COLD": "Accidental",
+    "HEAT": "Accidental",
+    "OVERDOSE": "Accidental",
+    "ACCIDENTAL": "Accidental",
+    "SUICIDE": "Intentional",
+    "HOMICIDE": "Intentional",
+    "COVID": "Communicable Disease",
+    "COMM_DISEASE": "Communicable Disease",
+    "CANCER": "Non-Communicable Disease",
+    "CARDIOVASCULAR": "Non-Communicable Disease",
+    "RESPIRATORY": "Non-Communicable Disease",
+    "NEUROPSYCHIATRIC": "Non-Communicable Disease",
+    "DIGESTIVE": "Non-Communicable Disease",
+    "GENITOURINARY": "Non-Communicable Disease",
+    "ENDOCRINE_METABOLIC": "Non-Communicable Disease",
+    "NON_COMM_DISEASE": "Non-Communicable Disease",
+}
+
+# level2 label -> level1 parent label
+level1_parent = {
+    "Accidental": "External/Injury (Unnatural Death)",
+    "Intentional": "External/Injury (Unnatural Death)",
+    "Communicable Disease": "Internal (Natural Death)",
+    "Non-Communicable Disease": "Internal (Natural Death)",
+}
+
+INTERNAL_LABEL = "Internal (Natural Death)"
+
+
+# ---------------------------------------------------------------------------
+# INITIALIZE OUTPUT COLUMNS
+# ---------------------------------------------------------------------------
+
+df["MATCH_COUNT"] = 0
+df["MATCHED_KEYWORDS"] = ""
+df["MATCHED_KEYWORD"] = ""
+df["MATCH_SCORE"] = np.nan
+df["MATCH_TYPE"] = ""
+df["MATCH_BASIS"] = "No match"   # "Level 3 keyword" / "Level 1 word only" / "No match"
+
+# Two slots (A, B), each carrying its own full Level 1 -> 2 -> 3 lineage,
+# mirroring the review template. Level 3 matches are grouped by their
+# Level 2 parent; each distinct parent group fills one slot.
+df["CLASS_LEVEL_1_A"] = ""
+df["CLASS_LEVEL_2_A"] = ""
+df["CLASS_LEVEL_3_A"] = ""
+df["CLASS_LEVEL_1_B"] = ""
+df["CLASS_LEVEL_2_B"] = ""
+df["CLASS_LEVEL_3_B"] = ""
+df["LEVEL2_GROUP_COUNT"] = 0
+df["LEVEL2_OVERFLOW"] = ""
+
+
+def find_exact(kw, text):
+    """Whole-word match; tolerates a plural 'S' (HEMORRHAGE -> HEMORRHAGES)."""
+    return re.search(rf"\b{re.escape(kw)}S?\b", text)
+
+
+def has_internal_word(text):
+    """NATURAL / ILLNESS as whole words, but not NON-NATURAL / UNNATURAL."""
+    for kw in internal_keywords:
+        if re.search(rf"(?<!NON-)(?<!NON )\b{re.escape(kw)}\b", text):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# MAIN MATCHING LOOP
+# ---------------------------------------------------------------------------
+
+for idx, text in df["CAUSE_CLEAN"].items():
+
+    if text == "":
+        continue
+
+    level3_matches = []
+
+    for flag, kws in level3_groups.items():
+
+        exact_matches_for_group = []
+
+        # exact matches
+        for kw in kws:
+            match = find_exact(kw, text)
+            if match:
+                exact_matches_for_group.append({
+                    "keyword": kw,
+                    "flag": flag,
+                    "score": 100,
+                    "type": "Exact",
+                    "position": match.start()
+                })
+
+        level3_matches.extend(exact_matches_for_group)
+
+        # fuzzy fallback, only if no exact match for this flag
+        if len(exact_matches_for_group) == 0:
+
+            best_kw = None
+            best_score = 0
+
+            for kw in kws:
+                score = fuzz.token_set_ratio(text, kw)
+                if score > best_score:
+                    best_score = score
+                    best_kw = kw
+
+            if best_score >= FUZZY_THRESHOLD:
+                level3_matches.append({
+                    "keyword": best_kw,
+                    "flag": flag,
+                    "score": best_score,
+                    "type": "Fuzzy",
+                    "position": float("inf")
+                })
+
+    # remove duplicate keywords, keeping the earliest position seen
+    unique_matches = {}
+    for match in level3_matches:
+        keyword = match["keyword"]
+        if keyword not in unique_matches:
+            unique_matches[keyword] = match
+        elif match["position"] < unique_matches[keyword]["position"]:
+            unique_matches[keyword] = match
+
+    # sort by where each match first appears in the text
+    level3_matches = sorted(
+        unique_matches.values(),
+        key=lambda x: x["position"]
+    )
+
+    # ------------------------------------------------------------------
+    # NEW: no Level 3 match. If the text still carries a Level 1 word
+    # (NATURAL / ILLNESS), the record is Internal at Level 1 and
+    # Undetermined at Levels 2 and 3. Otherwise it stays fully
+    # Undetermined (filled in after the loop).
+    # ------------------------------------------------------------------
+    if len(level3_matches) == 0:
+        if has_internal_word(text):
+            df.loc[idx, ["CLASS_LEVEL_1_A", "CLASS_LEVEL_2_A", "CLASS_LEVEL_3_A"]] = [
+                INTERNAL_LABEL, UNDETERMINED, UNDETERMINED
+            ]
+            df.loc[idx, "MATCH_BASIS"] = "Level 1 word only"
+        continue
+
+    df.loc[idx, "MATCH_BASIS"] = "Level 3 keyword"
+
+    # match diagnostics
+    df.loc[idx, "MATCH_COUNT"] = len(level3_matches)
+    df.loc[idx, "MATCHED_KEYWORDS"] = " | ".join(
+        match["keyword"] for match in level3_matches
+    )
+
+    primary = level3_matches[0]
+    df.loc[idx, "MATCHED_KEYWORD"] = primary["keyword"]
+    df.loc[idx, "MATCH_SCORE"] = primary["score"]
+    df.loc[idx, "MATCH_TYPE"] = primary["type"]
+
+    # ------------------------------------------------------------------
+    # group level3 matches by their level2 parent, preserving order of
+    # first appearance of each parent group in the text
+    # ------------------------------------------------------------------
+
+    groups = {}       # level2 parent -> ordered, deduped list of level3 labels
+    group_order = []  # order in which parents first appear
+
+    for match in level3_matches:
+        label3 = class3_labels[match["flag"]]
+        parent2 = level2_parent[match["flag"]]
+
+        if parent2 not in groups:
+            groups[parent2] = []
+            group_order.append(parent2)
+
+        if label3 not in groups[parent2]:
+            groups[parent2].append(label3)
+
+    # NEW: within a Level 2 parent, a specific label beats a generic
+    # "Other ..." label.
+    if SUPPRESS_GENERIC_WHEN_SPECIFIC:
+        for parent2 in group_order:
+            specific = [l for l in groups[parent2] if l not in GENERIC_LABELS]
+            if specific:
+                groups[parent2] = specific
+
+    df.loc[idx, "LEVEL2_GROUP_COUNT"] = len(group_order)
+
+    # slot A: first level2 group, with its own level1 parent
+    if len(group_order) >= 1:
+        parent_a = group_order[0]
+        df.loc[idx, "CLASS_LEVEL_1_A"] = level1_parent[parent_a]
+        df.loc[idx, "CLASS_LEVEL_2_A"] = parent_a
+        df.loc[idx, "CLASS_LEVEL_3_A"] = " | ".join(groups[parent_a])
+
+    # slot B: second level2 group, with its own level1 parent. If both
+    # groups share a level1 (e.g. Accidental + Intentional, both External),
+    # 1_A and 1_B will simply be equal -- same as a reviewer picking the
+    # same Level 1 in both chains.
+    if len(group_order) >= 2:
+        parent_b = group_order[1]
+        df.loc[idx, "CLASS_LEVEL_1_B"] = level1_parent[parent_b]
+        df.loc[idx, "CLASS_LEVEL_2_B"] = parent_b
+        df.loc[idx, "CLASS_LEVEL_3_B"] = " | ".join(groups[parent_b])
+
+    # a 3rd+ level2 group has no slot -- flagged for manual audit rather
+    # than silently dropped
+    if len(group_order) >= 3:
+        overflow_parents = group_order[2:]
+        overflow_labels = [
+            f"{p}: {' | '.join(groups[p])}" for p in overflow_parents
+        ]
+        df.loc[idx, "LEVEL2_OVERFLOW"] = " ; ".join(overflow_labels)
+
+
+# ---------------------------------------------------------------------------
+# FILL IN RECORDS WITH NO MATCH / NO SECOND CAUSE (matches the template)
+# ---------------------------------------------------------------------------
+
+# nothing matched and no Level 1 word -> slot A is Undetermined at every level
+# (records already set to Internal / Undetermined / Undetermined are skipped)
+no_match_mask = df["CLASS_LEVEL_1_A"] == ""
+df.loc[
+    no_match_mask,
+    ["CLASS_LEVEL_1_A", "CLASS_LEVEL_2_A", "CLASS_LEVEL_3_A"]
+] = UNDETERMINED
+
+# no second level2 group -> slot B is N/A at every level, the same value
+# reviewers select when there is no second cause
+no_second_mask = df["CLASS_LEVEL_3_B"] == ""
+df.loc[
+    no_second_mask,
+    ["CLASS_LEVEL_1_B", "CLASS_LEVEL_2_B", "CLASS_LEVEL_3_B"]
+] = NA
+
+
+# ---------------------------------------------------------------------------
+# DERIVE BOOLEAN FLAGS FROM THE CLASS COLUMNS (single source of truth --
+# these are no longer computed by a separate keyword pass, so they can't
+# drift out of sync with CLASS_LEVEL_1/2/3)
+# ---------------------------------------------------------------------------
+
+level3_combined = df["CLASS_LEVEL_3_A"] + " | " + df["CLASS_LEVEL_3_B"]
+level2_combined = df["CLASS_LEVEL_2_A"] + " | " + df["CLASS_LEVEL_2_B"]
+level1_combined = df["CLASS_LEVEL_1_A"] + " | " + df["CLASS_LEVEL_1_B"]
+
+
+def _contains_label(combined_col, label):
+    return combined_col.apply(
+        lambda x: label in [s.strip() for s in x.split("|")]
+    )
+
+
+level3_flags = [
+    "COLD", "HEAT", "OVERDOSE", "SUICIDE", "HOMICIDE", "CARDIOVASCULAR",
+    "RESPIRATORY", "CANCER", "NEUROPSYCHIATRIC", "COVID", "COMM_DISEASE",
+    "NON_COMM_DISEASE", "ACCIDENTAL", "DIGESTIVE", "GENITOURINARY",
+    "ENDOCRINE_METABOLIC",
+]
+
+for flag in level3_flags:
+    df[flag] = _contains_label(level3_combined, class3_labels[flag])
+
+level2_flag_map = {
+    "Accidental": "ACCIDENTAL",
+    "Intentional": "INTENTIONAL",
+    "Communicable Disease": "COMM_DISEASE",
+    "Non-Communicable Disease": "NON_COMM_DISEASE",
+}
+
+for label, flag in level2_flag_map.items():
+    df[flag] = _contains_label(level2_combined, label)
+
+df["EXTERNAL"] = _contains_label(level1_combined, "External/Injury (Unnatural Death)")
+df["INTERNAL"] = _contains_label(level1_combined, INTERNAL_LABEL)
+# fully undetermined only (Level 1 itself is Undetermined)
+df["UNDETERMINED"] = df["CLASS_LEVEL_1_A"] == UNDETERMINED
+
+
+# ---------------------------------------------------------------------------
+# FINAL COLUMN ORDER
+# ---------------------------------------------------------------------------
+
+final_column_order = [
+    "CASE_NUMBER", "CAUSE",
+    "MATCH_BASIS",
+    "MATCH_COUNT", "MATCHED_KEYWORDS", "MATCHED_KEYWORD", "MATCH_SCORE", "MATCH_TYPE",
+    "EXTERNAL", "INTERNAL", "UNDETERMINED",
+    "ACCIDENTAL", "INTENTIONAL", "COMM_DISEASE", "NON_COMM_DISEASE",
+    "COLD", "HEAT", "OVERDOSE", "SUICIDE", "HOMICIDE", "COVID",
+    "CARDIOVASCULAR", "RESPIRATORY", "CANCER", "NEUROPSYCHIATRIC",
+    "DIGESTIVE", "GENITOURINARY", "ENDOCRINE_METABOLIC",
+    "LEVEL2_GROUP_COUNT", "LEVEL2_OVERFLOW",
+    "CLASS_LEVEL_1_A", "CLASS_LEVEL_2_A", "CLASS_LEVEL_3_A",
+    "CLASS_LEVEL_1_B", "CLASS_LEVEL_2_B", "CLASS_LEVEL_3_B",
+]
+
+remaining = [c for c in df.columns if c not in final_column_order]
+df = df[final_column_order + remaining]
+
+
+# ---------------------------------------------------------------------------
+# EXPORT
+# ---------------------------------------------------------------------------
+
+df.to_excel(output_file, index=False)
+```
+
 
 ```{r lookingatoutput}
 output<-read_xlsx("code/cod_algorithm_extras/b_01_full_results_ICD.xlsx")
@@ -1667,7 +2177,8 @@ write.csv(
 )
 
 ```
-#pull round 1 again
+
+#pulling round 1 again without re-adding to used_ids
 ```{r repullround1}
 # Load data
 df <- readRDS("data/hcmd.rds")
@@ -1774,7 +2285,8 @@ write.csv(
 )
 
 ```
-#again round 2
+
+#again round 2 without re-adding to used_ids
 ```{r pulling round 2}
 # Load data
 df <- readRDS("data/hcmd.rds")
@@ -1914,7 +2426,7 @@ write.csv(
 )
 ```
 
-#updating round 3 (full sample)
+#updating round 3 (full sample) without re-adding to used_ids
 ```{r updating round3}
 
 # Pulling round 3
@@ -2006,62 +2518,8 @@ write.csv(
 
 ```
 
-#checking round files 
-```{r roundid}
-library(dplyr)
 
-registry <- "code/cod_algorithm_extras/used_review_ids.csv"
-
-# Back up the current registry first
-file.copy(registry, sub("\\.csv$", "_backup.csv", registry), overwrite = TRUE)
-
-round_files <- c(
-  "code/cod_algorithm_extras/review_round1_sample.csv",
-  "code/cod_algorithm_extras/review_round2_sample.csv",
-  "code/cod_algorithm_extras/review_round3_sample.csv"
-)
-stopifnot(all(file.exists(round_files)))
-
-# Rebuild from what was actually sampled (rounds 1-3 only, not round 4)
-rebuilt <- bind_rows(lapply(round_files, function(f) {
-  read.csv(f, colClasses = "character") %>% select(case_number)
-})) %>%
-  distinct()
-
-nrow(rebuilt)   # expect about 1,100 (50 + 50 + 1000)
-
-# See how many extra ids were in the old registry
-old <- read.csv(sub("\\.csv$", "_backup.csv", registry), colClasses = "character")
-length(setdiff(old$case_number, rebuilt$case_number))
-
-write.csv(rebuilt, registry, row.names = FALSE)
-```
-
-# Compare eligible dataset proportions to final sample proportions
-
-```{r checking}
-state_check <- eligible %>%
-  count(state_abbrev, name = "eligible_n") %>%
-  mutate(
-    eligible_prop = eligible_n / sum(eligible_n)
-  ) %>%
-  left_join(
-    round3 %>%
-      count(state_abbrev, name = "sample_n") %>%
-      mutate(
-        sample_prop = sample_n / sum(sample_n)
-      ),
-    by = "state_abbrev"
-  ) %>%
-  mutate(
-    difference = sample_prop - eligible_prop
-  )
-
-state_check
-```
-
-
-#round3updated sample
+#round3updated sample 
 ```{r test3}
 library(dplyr)
 
@@ -2102,7 +2560,7 @@ write.csv(
 
 ```
 
-#pulling round 4 (used as demo round 3)
+#pulling round 4 (used as demo round 3) without re-adding to used_ids
 ```{r round 4}
 
 # Pulling round 4
