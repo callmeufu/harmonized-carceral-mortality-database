@@ -357,10 +357,8 @@ ucla_vs_hifld |> filter(!in_hifld) |> arrange(abb, ucla_clean) |> print(n = Inf)
 hifld_unmatched_tbl <- hifld_tbl |>
   anti_join(ucla_clean_tbl, by = c("abb", "hifld_name" = "ucla_clean"))
 
-hifld_unmatched_tbl |> arrange(abb, hifld_name) |> print(n = Inf)
 
 hifld_unmatched <- hifld |> semi_join(hifld_unmatched_tbl, by = "hifld_id")
-
 
 ucla_unmatched_tbl <- ucla_tbl |>
   filter(!is.na(abb)) |>
@@ -371,3 +369,255 @@ ucla_unmatched_tbl <- ucla_tbl |>
 
 nrow(ucla_unmatched_tbl)
 ```
+
+
+doing reorganized analysis
+```{r reorg}
+# ---- 1. UCLA clean names vs HIFLD -----------------------------
+
+hifld <- st_read("latest_facility_boundaries.gpkg")
+
+hifld_tbl <- hifld |>
+  st_drop_geometry() |>
+  transmute(
+    abb = STATE,
+    hifld_name = norm(NAME)
+  ) |>
+  distinct()
+
+# Unique UCLA clean names
+ucla_clean_names <- ucla_tbl |>
+  filter(!is.na(abb), !is.na(ucla_clean)) |>
+  distinct(abb, clean_name = ucla_clean)
+
+# Identify UCLA names matching HIFLD
+ucla_hifld_names <- ucla_clean_names |>
+  semi_join(
+    hifld_tbl,
+    by = c("abb", "clean_name" = "hifld_name")
+  )
+
+# Summary
+ucla_clean_names |>
+  mutate(
+    in_hifld = paste(abb, clean_name) %in%
+      paste(ucla_hifld_names$abb, ucla_hifld_names$clean_name)
+  ) |>
+  count(in_hifld) |>
+  mutate(percent = round(n / sum(n) * 100, 1))
+
+# UCLA names NOT matching HIFLD
+ucla_clean_names |>
+  anti_join(
+    hifld_tbl,
+    by = c("abb", "clean_name" = "hifld_name")
+  ) |>
+  arrange(abb, clean_name)
+# ---- 2. UCLA-HIFLD clean names vs HCMD ------------------------
+
+# HCMD unique clean names
+hcmd_clean_names <- hcmd_tbl |>
+  filter(!is.na(abb), !is.na(hcmd_clean)) |>
+  distinct(abb, clean_name = hcmd_clean)
+
+# Compare UCLA-HIFLD names with HCMD
+clean_name_comparison <- full_join(
+  ucla_hifld_names |>
+    mutate(in_ucla_hifld = TRUE),
+
+  hcmd_clean_names |>
+    mutate(in_hcmd = TRUE),
+
+  by = c("abb", "clean_name")
+) |>
+  mutate(
+    found_in = case_when(
+      !is.na(in_ucla_hifld) & !is.na(in_hcmd) ~ "Both",
+      !is.na(in_ucla_hifld) ~ "UCLA-HIFLD only",
+      TRUE ~ "HCMD only"
+    ),
+    State = state.name[match(abb, state.abb)]
+  )
+
+# Summary
+clean_name_comparison |>
+  count(found_in) |>
+  mutate(percent = round(n / sum(n) * 100, 1))
+
+# UCLA-HIFLD names missing from HCMD
+clean_name_comparison |>
+  filter(found_in == "UCLA-HIFLD only") |>
+  arrange(State, clean_name)
+
+# ---- 3. UCLA-HIFLD mappings vs HCMD ---------------------------
+
+# UCLA mappings restricted to HIFLD-matched clean names
+ucla_hifld_mappings <- ucla_tbl |>
+  filter(
+    !is.na(abb),
+    !is.na(raw_spelling),
+    !is.na(ucla_clean)
+  ) |>
+  transmute(
+    abb,
+    raw_spelling,
+    clean_name = ucla_clean
+  ) |>
+  distinct() |>
+  semi_join(
+    ucla_hifld_names,
+    by = c("abb", "clean_name")
+  )
+
+# HCMD mappings
+hcmd_mappings <- hcmd_tbl |>
+  filter(
+    !is.na(abb),
+    !is.na(raw_spelling),
+    !is.na(hcmd_clean)
+  ) |>
+  transmute(
+    abb,
+    raw_spelling,
+    clean_name = hcmd_clean
+  ) |>
+  distinct()
+
+# Compare exact mappings
+walk_comparison <- full_join(
+  ucla_hifld_mappings |>
+    mutate(in_ucla_hifld = TRUE),
+
+  hcmd_mappings |>
+    mutate(in_hcmd = TRUE),
+
+  by = c("abb", "raw_spelling", "clean_name")
+) |>
+  mutate(
+    found_in = case_when(
+      !is.na(in_ucla_hifld) & !is.na(in_hcmd) ~ "Both",
+      !is.na(in_ucla_hifld) ~ "UCLA-HIFLD only",
+      TRUE ~ "HCMD only"
+    ),
+    State = state.name[match(abb, state.abb)]
+  )
+
+# Summary of UCLA-HIFLD walks
+walk_comparison |>
+  filter(found_in != "HCMD only") |>
+  count(found_in) |>
+  mutate(percent = round(n / sum(n) * 100, 1))
+
+# UCLA-HIFLD walks missing from HCMD
+walk_comparison |>
+  filter(found_in == "UCLA-HIFLD only") |>
+  arrange(State, clean_name, raw_spelling)
+
+```
+
+```{r clean and walks}
+# ---- 5. Incremental UCLA dictionary coverage -----------------
+
+# Identify clean-name groups
+shared_clean_names <- clean_name_comparison |>
+  filter(found_in == "Both") |>
+  distinct(abb, clean_name)
+
+additional_clean_names <- clean_name_comparison |>
+  filter(found_in == "UCLA-HIFLD only") |>
+  distinct(abb, clean_name)
+
+
+# GROUP 1: Shared clean names
+# Clean names already in HCMD
+
+shared_name_walks <- ucla_hifld_mappings |>
+  semi_join(
+    shared_clean_names,
+    by = c("abb", "clean_name")
+  )
+
+# Exact walks already shared with HCMD
+shared_walks <- shared_name_walks |>
+  semi_join(
+    hcmd_mappings,
+    by = c("abb", "raw_spelling", "clean_name")
+  )
+
+# Additional UCLA walks for existing HCMD clean names
+new_walks_shared_names <- shared_name_walks |>
+  anti_join(
+    hcmd_mappings,
+    by = c("abb", "raw_spelling", "clean_name")
+  )
+
+
+# GROUP 2: Additional HIFLD clean names
+# Clean names not currently in HCMD
+
+additional_name_walks <- ucla_hifld_mappings |>
+  semi_join(
+    additional_clean_names,
+    by = c("abb", "clean_name")
+  )
+
+
+# ---- Summary table --------------------------------------------
+
+incremental_summary <- bind_rows(
+
+  tibble(
+    category = "1. Shared clean names",
+    clean_names = nrow(shared_clean_names),
+    ucla_walks = nrow(shared_name_walks),
+    shared_walks = nrow(shared_walks),
+    additional_walks = nrow(new_walks_shared_names)
+  ),
+
+  tibble(
+    category = "2. Additional HIFLD clean names",
+    clean_names = nrow(additional_clean_names),
+    ucla_walks = nrow(additional_name_walks),
+    shared_walks = 0L,
+    additional_walks = nrow(additional_name_walks)
+  )
+)
+
+# Display results
+incremental_summary
+
+
+# ---- Overall totals -------------------------------------------
+
+incremental_summary |>
+  summarise(
+    total_clean_names = sum(clean_names),
+    total_ucla_walks = sum(ucla_walks),
+    total_shared_walks = sum(shared_walks),
+    total_additional_walks = sum(additional_walks)
+  )
+
+
+# ---- Export / inspect proposed additions ----------------------
+
+# New walks for existing HCMD clean names
+new_walks_shared_names |>
+  arrange(abb, clean_name, raw_spelling)
+
+# All walks for additional HIFLD clean names
+additional_name_walks |>
+  arrange(abb, clean_name, raw_spelling)
+
+# Combine all proposed additions
+all_new_walks <- bind_rows(
+  new_walks_shared_names,
+  additional_name_walks
+) |>
+  distinct() |>
+  mutate(State = state.name[match(abb, state.abb)]) |>
+  select(State, abb, raw_spelling, clean_name) |>
+  arrange(State, clean_name, raw_spelling)
+
+
+```
+
