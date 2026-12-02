@@ -354,3 +354,74 @@ m_r3 <- score_metrics(res_r3$cases, algo_cols_r3, md_cols_r3)
 
 knitr::kable(m_r3$summary, digits = 3)
 ```
+
+#disagreement exploration
+```{r disagree}
+# One row per case x level where the algorithm and the MD sets differ.
+#   missed = MD labels the algorithm did not return   (hurts recall)
+#   extra  = algorithm labels the MD did not give     (hurts precision)
+#   extra_cols : optional columns from `cases` to carry along for review,
+#                e.g. a narrative or free-text field
+disagreement_table <- function(cases, algo_cols, md_cols,
+                               md_fill_undetermined = TRUE,
+                               extra_cols = NULL,
+                               include_agreements = FALSE) {
+
+  algo <- level_sets(cases, algo_cols, fill_undetermined = FALSE)
+  md   <- level_sets(cases, md_cols,   fill_undetermined = md_fill_undetermined)
+
+  out <- map_dfr(names(algo_cols), function(lvl) {
+    a <- algo[[lvl]]; m <- md[[lvl]]
+    tibble(
+      case_number      = cases$case_number,
+      level            = lvl,
+      md_labels        = map_chr(m, ~ paste(.x, collapse = "; ")),
+      algorithm_labels = map_chr(a, ~ paste(.x, collapse = "; ")),
+      md_preferred     = get_preferred(cases, md_cols[[lvl]][1]),
+      missed           = map2_chr(m, a, ~ paste(setdiff(.x, .y), collapse = "; ")),
+      extra            = map2_chr(m, a, ~ paste(setdiff(.y, .x), collapse = "; ")),
+      n_shared         = map2_int(m, a, ~ length(intersect(.x, .y))),
+      n_missed         = map2_int(m, a, ~ length(setdiff(.x, .y))),
+      n_extra          = map2_int(m, a, ~ length(setdiff(.y, .x)))
+    )
+  }) %>%
+    mutate(
+      disagreement_type = case_when(
+        n_missed == 0 & n_extra == 0 ~ "Agree",
+        n_missed == 0                ~ "Algorithm adds extra label(s)",
+        n_extra  == 0                ~ "Algorithm misses MD label(s)",
+        n_shared == 0                ~ "No overlap",
+        TRUE                         ~ "Partial overlap"
+      ),
+      pref_captured = map2_dbl(md_preferred, algorithm_labels,
+                               ~ if (is.na(.x)) NA_real_
+                                 else as.numeric(.x %in% strsplit(.y, "; ")[[1]]))
+    )
+
+  if (!include_agreements) out <- out %>% filter(disagreement_type != "Agree")
+
+  if (!is.null(extra_cols)) {
+    out <- out %>%
+      left_join(cases %>% select(case_number, all_of(extra_cols)),
+                by = "case_number")
+  }
+
+  out %>% arrange(case_number, level)
+}
+
+dis_r3 <- disagreement_table(res_r3$cases, algo_cols_r3, md_cols_r3)
+
+# How many disagreements, by level and type
+dis_r3 %>%
+  count(level, disagreement_type) %>%
+  pivot_wider(names_from = level, values_from = n, values_fill = 0) %>%
+  knitr::kable()
+
+# The cases themselves
+
+dis_r3 %>%
+  select(case_number, level, disagreement_type,
+         md_labels, algorithm_labels, missed, extra, pref_captured) %>%
+  knitr::kable()
+
+```
