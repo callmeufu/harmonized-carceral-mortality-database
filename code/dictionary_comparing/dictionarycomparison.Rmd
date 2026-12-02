@@ -713,3 +713,143 @@ checks <- all_new_walks |>
 checks |> mutate(ok = expected == parsed) |> print(n = Inf)
 
 ```
+
+#adding 
+```{python}
+"""
+Merge ucla_additions_for_hcmd.txt into a_00_all_facility_dictionaries.py.
+
+- Entries are inserted at the end of each existing XX_facilities dictionary.
+- A comma is added after the last existing entry if it is missing
+  (inline comments are kept).
+- States with no existing dictionary (e.g. HI) get a new XX_facilities
+  dictionary, placed in alphabetical order.
+- Writes a NEW file; the original is not modified.
+- Finishes with a check that nothing was lost or changed.
+
+Edit the three paths below, then run it (in R: paste into a {python} chunk,
+or use reticulate::py_run_file("merge_ucla_additions.py")).
+"""
+import re, io, ast, tokenize, importlib.util
+
+# ---- paths (edit these) ----------------------------------------------------
+SRC = "a_00_all_facility_dictionaries.py"                    # current dictionary file
+ADD = "ucla_additions_for_hcmd.txt"                          # file written by the R export
+OUT = "a_00_all_facility_dictionaries_with_ucla.py"          # new file to create
+# -----------------------------------------------------------------------------
+
+src = open(SRC, newline="").read().split("\n")
+add = open(ADD, newline="").read().split("\n")
+
+# parse additions file: {state: ("paste" | "new", [lines])}
+blocks, i = {}, 0
+while i < len(add):
+    m = re.match(r"# ([A-Z]{2}) - (PASTE INSIDE EXISTING|NEW DICTIONARY)", add[i])
+    if not m:
+        i += 1
+        continue
+    abb, kind = m.group(1), m.group(2)
+    i += 2                                   # skip header line and closing banner
+    body = []
+    while i < len(add) and add[i].strip() != "" and not add[i].startswith("# ===="):
+        body.append(add[i])
+        i += 1
+    blocks[abb] = ("paste" if kind.startswith("PASTE") else "new", body)
+
+
+def find_dict(abb):
+    """Return (start_line, closing_brace_line) of XX_facilities in src."""
+    pat = re.compile(rf"^{abb}_facilities\s*=\s*\{{")
+    start = next(k for k, l in enumerate(src) if pat.match(l))
+    close = next(k for k in range(start + 1, len(src))
+                 if re.match(r"^\s*\}\s*(#.*)?$", src[k]))
+    return start, close
+
+
+def ensure_trailing_comma(seg):
+    """seg = dict lines from 'XX = {' to the closing '}'. Add a missing comma."""
+    text = "\n".join(seg) + "\n"
+    toks = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    skip = {tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE,
+            tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER}
+    sig = [t for t in toks if t.type not in skip]
+    last = sig[-2]                           # last token before the closing brace
+    if last.string in (",", "{"):
+        return seg, False
+    r, c = last.end
+    seg[r - 1] = seg[r - 1][:c] + "," + seg[r - 1][c:]
+    return seg, True
+
+
+# insert into existing dictionaries, bottom-up so line numbers stay valid
+edits = sorted(((*find_dict(a), body, a) for a, (k, body) in blocks.items() if k == "paste"),
+               reverse=True)
+commas_fixed = []
+for s, c, body, abb in edits:
+    seg, changed = ensure_trailing_comma(src[s:c + 1])
+    if changed:
+        commas_fixed.append(abb)
+    src[s:c + 1] = seg[:-1] + body + [seg[-1]]
+
+# brand-new dictionaries, placed before the next state alphabetically
+STATE_NAMES = {"HI": "HAWAII"}
+for abb, (kind, body) in sorted(blocks.items()):
+    if kind != "new":
+        continue
+    later = sorted(m.group(1) for l in src
+                   for m in [re.match(r"^([A-Z]{2})_facilities\s*=\s*\{", l)]
+                   if m and m.group(1) > abb)
+    s, _ = find_dict(later[0])
+    k = s
+    while k > 0 and (src[k - 1].startswith("#") or src[k - 1].strip() == ""):
+        k -= 1
+        if src[k].startswith("# ====") and src[k + 1].startswith("# ") \
+                and not src[k + 1].startswith("# ===="):
+            break
+    banner = "# " + "=" * 70
+    src[k:k] = [banner, f"# {abb} - {STATE_NAMES.get(abb, abb)} FACILITIES", banner, ""] \
+               + body + ["", ""]
+
+open(OUT, "w", newline="").write("\n".join(src))
+print(f"Wrote {OUT}: {len(blocks)} states; trailing commas added in {len(commas_fixed)} dicts")
+
+
+# ---- verification ------------------------------------------------------------
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return {k: v for k, v in vars(mod).items() if isinstance(v, dict) and not k.startswith("__")}
+
+old, new = load(SRC, "old_dicts"), load(OUT, "new_dicts")
+
+expected, cur = {}, None
+for line in add:
+    m = re.match(r"# ([A-Z]{2}) - ", line)
+    if m:
+        cur = m.group(1)
+        expected[cur] = {}
+    elif cur and line.startswith('    "'):
+        expected[cur].update(ast.literal_eval("{" + line.strip() + "}"))
+
+problems = []
+for k, od in old.items():
+    if k not in new:
+        problems.append(f"missing dict {k}")
+    elif any(new[k].get(a) != b for a, b in od.items()):
+        problems.append(f"existing entries changed in {k}")
+for abb, entries in expected.items():
+    nd = new.get(f"{abb}_facilities", {})
+    clash = [a for a in entries if a in old.get(f"{abb}_facilities", {})]
+    if clash:
+        problems.append(f"{abb}: {len(clash)} keys already existed (new value overwrote old?)")
+    if any(nd.get(a) != b for a, b in entries.items()):
+        problems.append(f"{abb}: some additions missing")
+
+n_old = sum(len(v) for k, v in old.items() if k.endswith("_facilities"))
+n_new = sum(len(v) for k, v in new.items() if k.endswith("_facilities"))
+n_exp = sum(len(v) for v in expected.values())
+print(f"facility entries: {n_old} -> {n_new} (expected +{n_exp}, got +{n_new - n_old})")
+print("PROBLEMS:", problems if problems else "none")
+
+```
