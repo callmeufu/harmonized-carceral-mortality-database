@@ -621,3 +621,95 @@ all_new_walks <- bind_rows(
 
 ```
 
+```{r tester}
+
+# 2. new walks whose spelling already exists in HCMD under a different clean name
+conflicts <- all_new_walks |>
+  inner_join(hcmd_mappings |> rename(hcmd_clean_name = clean_name),
+             by = c("abb", "raw_spelling")) |>
+  filter(clean_name != hcmd_clean_name)
+nrow(conflicts)
+
+# spellings UCLA itself maps to more than one clean name in a state
+all_new_walks |> count(abb, raw_spelling) |> filter(n > 1)
+
+# 4. states in the additions with no HCMD dictionary
+setdiff(unique(all_new_walks$abb), names(hcmd_list))
+
+```
+
+#to add to hcmd 
+```{r add to hcmd}
+# Turn `all_new_walks` (State, abb, raw_spelling, clean_name) into Python
+# dictionary entries for a_00_all_facility_dictionaries.py.
+# Run after the "clean and walks" chunk. Needs: dplyr, purrr, reticulate.
+#
+# Output: ucla_additions_for_hcmd.txt
+#   - states that already have XX_facilities: a block of entries to paste
+#     inside the existing dictionary, just before its closing "}"
+#   - states with no dictionary yet (HI): a complete XX_facilities = {...}
+
+library(dplyr)
+library(purrr)
+
+# Python double-quoted string; escapes backslashes and double quotes.
+py_str <- function(x) paste0('"', gsub('(["\\\\])', '\\\\\\1', x), '"')
+
+banner <- function(txt) {
+  c("# ======================================================================",
+    paste0("# ", txt),
+    "# ======================================================================")
+}
+
+state_block <- function(d, existing_states) {
+  abb     <- d$abb[1]
+  entries <- sprintf("    %s: %s,", py_str(d$raw_spelling), py_str(d$clean_name))
+
+  if (abb %in% existing_states) {
+    # paste inside the existing dictionary
+    c(banner(paste0(abb, " - PASTE INSIDE EXISTING ", abb, "_facilities (before the closing brace)")),
+      "    # added from UCLA dictionary (HIFLD-linked walks not already in HCMD)",
+      entries,
+      "")
+  } else {
+    # brand-new dictionary
+    c(banner(paste0(abb, " - NEW DICTIONARY (no existing ", abb, "_facilities)")),
+      paste0(abb, "_facilities = {"),
+      "    # added from UCLA dictionary (HIFLD-linked walks)",
+      entries,
+      "}",
+      "")
+  }
+}
+
+existing_states <- names(hcmd_list)
+
+blocks <- all_new_walks |>
+  arrange(abb, clean_name, raw_spelling) |>
+  group_split(abb) |>
+  map(\(d) state_block(d, existing_states))
+
+con <- file("ucla_additions_for_hcmd.txt", open = "w", encoding = "UTF-8")
+writeLines(unlist(blocks), con)
+close(con)
+
+# ---- sanity checks ---------------------------------------------------------
+
+# 1. entries per state
+all_new_walks |> count(abb, name = "entries_to_add") |> print(n = Inf)
+
+# 2. Python can parse every block, and the entry count matches.
+#    (Each block is wrapped in braces just for this test; comments are fine.)
+checks <- all_new_walks |>
+  arrange(abb, clean_name, raw_spelling) |>
+  group_split(abb) |>
+  map_dfr(\(d) {
+    entries <- sprintf("    %s: %s,", py_str(d$raw_spelling), py_str(d$clean_name))
+    reticulate::py_run_string(paste0("tmp_dict = {\n", paste(entries, collapse = "\n"), "\n}"))
+    tibble(abb = d$abb[1],
+           expected = nrow(d),
+           parsed   = length(reticulate::py$tmp_dict))
+  })
+checks |> mutate(ok = expected == parsed) |> print(n = Inf)
+
+```
